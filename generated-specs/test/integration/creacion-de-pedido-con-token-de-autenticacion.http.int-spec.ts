@@ -1,4 +1,4 @@
-// HTTP contract of the application layer (POST /api/v1/creacion-de-pedido-con-token-de-autenticacion/:id/:command) against PostgreSQL.
+// HTTP contract of the application layer (POST /api/v1/creacion-de-pedido-con-token-de-autenticacion/:id/:command, GET /api/v1/creacion-de-pedido-con-token-de-autenticacion[/:id]) against PostgreSQL.
 // Requires DATABASE_URL (and AMQP_URL for the relay worker). Run with: npm run test:integration
 import { randomUUID } from 'crypto';
 import { NestFactory } from '@nestjs/core';
@@ -16,9 +16,15 @@ describe('CreacionDePedidoConTokenDeAutenticacion HTTP application layer', () =>
   let pool: Pool;
   let base: string;
   const tenant = `tenant-${randomUUID()}`;
-  const token = (claims: Record<string, unknown>) => `Bearer ${signJwt(claims, SECRET)}`;
-  const post = (path: string, headers: Record<string, string>, body: unknown = {}) =>
+  /** Every role the service's features name: the token of a user allowed to do everything. */
+  const ROLES: string[] = [];
+  const PAYLOAD: Record<string, unknown> = {};
+  const REQUIRED: string[] = [];
+  const COMMAND_ROLES: string[] = [];
+  const token = (claims: Record<string, unknown>) => `Bearer ${signJwt({ roles: ROLES, ...claims }, SECRET)}`;
+  const post = (path: string, headers: Record<string, string>, body: unknown = PAYLOAD) =>
     fetch(`${base}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+  const get = (path: string, headers: Record<string, string>) => fetch(`${base}${path}`, { headers });
 
   beforeAll(async () => {
     pool = new Pool({ connectionString: pgConnectionString() });
@@ -57,6 +63,33 @@ describe('CreacionDePedidoConTokenDeAutenticacion HTTP application layer', () =>
   it('maps domain validation errors to 422', async () => {
     const res = await post(`/api/v1/creacion-de-pedido-con-token-de-autenticacion/${randomUUID()}/no_such_command`, { authorization: token({ [TENANT_CLAIM]: tenant }) });
     expect(res.status).toBe(422);
+  });
+
+  it('reads back what the commands wrote, for the token tenant only', async () => {
+    const id = randomUUID();
+    const auth = { authorization: token({ [TENANT_CLAIM]: tenant }) };
+    expect((await post(`/api/v1/creacion-de-pedido-con-token-de-autenticacion/${id}/process_creacion_de_pedido_con_token_de_autenticacion`, auth)).status).toBe(202);
+    const one = await get(`/api/v1/creacion-de-pedido-con-token-de-autenticacion/${id}`, auth);
+    expect(one.status).toBe(200);
+    expect(await one.json()).toMatchObject({ id, version: 1, ...{} });
+    const page = await (await get(`/api/v1/creacion-de-pedido-con-token-de-autenticacion?size=200`, auth)).json();
+    expect(page.items.map((i: { id: string }) => i.id)).toContain(id);
+    expect((await get(`/api/v1/creacion-de-pedido-con-token-de-autenticacion/${id}`, { authorization: token({ [TENANT_CLAIM]: `other-${tenant}` }) })).status).toBe(404);
+    // Without a token: the default tenant when the feature reads in public, else 401.
+    expect((await get(`/api/v1/creacion-de-pedido-con-token-de-autenticacion`, {})).status).toBe(401);
+  });
+
+  it('rejects a payload that breaks the fields of the feature with 422 and the fields', async () => {
+    if (!REQUIRED.length) return;
+    const res = await post(`/api/v1/creacion-de-pedido-con-token-de-autenticacion/${randomUUID()}/process_creacion_de_pedido_con_token_de_autenticacion`, { authorization: token({ [TENANT_CLAIM]: tenant }) }, {});
+    expect(res.status).toBe(422);
+    expect((await res.json()).errors.map((e: { field: string }) => e.field)).toContain(REQUIRED[0]);
+  });
+
+  it('answers 403 when the token lacks the role the feature requires', async () => {
+    if (!COMMAND_ROLES.length) return;
+    const res = await post(`/api/v1/creacion-de-pedido-con-token-de-autenticacion/${randomUUID()}/process_creacion_de_pedido_con_token_de_autenticacion`, { authorization: token({ [TENANT_CLAIM]: tenant, roles: [] }) });
+    expect(res.status).toBe(403);
   });
 
   it('reports liveness and database readiness without a token', async () => {

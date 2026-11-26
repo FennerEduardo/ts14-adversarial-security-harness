@@ -15,6 +15,12 @@ trace.setGlobalTracerProvider(new BasicTracerProvider({ spanProcessors: [new Sim
 
 const COMMAND = 'process_creacion_de_pedido_con_token_de_autenticacion';
 const EVENT = 'ProcessCreacionDePedidoConTokenDeAutenticacionCompleted';
+/** A payload that passes the command's rules (from the feature's fields). */
+const PAYLOAD: Record<string, unknown> = {};
+const REQUIRED: string[] = [];
+/** The fields the reads return: secrets (a password) are never stored. */
+const visiblePayload = (p: Record<string, unknown>) => Object.fromEntries(Object.entries(p).filter(([k]) => !/^(password|password_confirmation|current_password|new_password|passwd|secret|token|api_key|apikey)$/i.test(k) && !/^(id|state|version)$/.test(k)));
+const ROLES: string[] = [];
 let pool: Pool;
 let broker: Broker;
 let schema: string;
@@ -75,7 +81,7 @@ afterEach(async () => {
 describe('CreacionDePedidoConTokenDeAutenticacion runtime (PostgreSQL + event broker)', () => {
   it('IT1 persists the aggregate and exactly one outbox row atomically; a domain error persists nothing', async () => {
     const service = new CommandService(pool, schema);
-    const result = await service.handle({ tenantId: 't1', aggregateId: 'agg-1', command: COMMAND });
+    const result = await service.handle({ tenantId: 't1', aggregateId: 'agg-1', command: COMMAND, payload: PAYLOAD });
     expect(result).toMatchObject({ status: 'created', eventType: EVENT, version: 1 });
     expect(await service.load('t1', 'agg-1')).toMatchObject({ version: 1 });
     expect(await count('ghk_outbox', 'aggregate_id = $1', ['agg-1'])).toBe(1);
@@ -89,7 +95,7 @@ describe('CreacionDePedidoConTokenDeAutenticacion runtime (PostgreSQL + event br
   it('IT2 five concurrent requests with one idempotency key produce one effect and identical responses', async () => {
     const service = new CommandService(pool, schema);
     const results = await Promise.all(Array.from({ length: 5 }, () =>
-      service.handle({ tenantId: 't1', aggregateId: 'agg-1', command: COMMAND, idempotencyKey: 'key-1' })));
+      service.handle({ tenantId: 't1', aggregateId: 'agg-1', command: COMMAND, payload: PAYLOAD, idempotencyKey: 'key-1' })));
     expect(await count('ghk_outbox')).toBe(1);
     expect(await service.load('t1', 'agg-1')).toMatchObject({ version: 1 });
     expect(results.filter(r => r.status === 'created')).toHaveLength(1);
@@ -98,7 +104,7 @@ describe('CreacionDePedidoConTokenDeAutenticacion runtime (PostgreSQL + event br
 
   it('IT3 two concurrent relays publish every outbox event exactly once', async () => {
     const service = new CommandService(pool, schema);
-    for (let i = 0; i < 20; i++) await service.handle({ tenantId: 't1', aggregateId: `agg-${i}`, command: COMMAND });
+    for (let i = 0; i < 20; i++) await service.handle({ tenantId: 't1', aggregateId: `agg-${i}`, command: COMMAND, payload: PAYLOAD });
     const [a, b] = await Promise.all([broker.publisher(t.exchange), broker.publisher(t.exchange)]);
     const drain = async (relay: OutboxRelay, worker: string) => {
       let total = 0;
@@ -114,11 +120,29 @@ describe('CreacionDePedidoConTokenDeAutenticacion runtime (PostgreSQL + event br
     expect(new Set(received.map(m => m.messageId)).size).toBe(20);
   });
 
+  it('IT8 the reads return what the commands wrote; the fields and the roles of the feature are enforced', async () => {
+    const service = new CommandService(pool, schema);
+    await service.handle({ tenantId: 't1', aggregateId: 'read-1', command: COMMAND, payload: PAYLOAD });
+    expect(await service.get('t1', 'CreacionDePedidoConTokenDeAutenticacion', 'read-1')).toMatchObject({ id: 'read-1', version: 1, ...visiblePayload(PAYLOAD) });
+    for (const secret of Object.keys(PAYLOAD).filter(k => /^(password|password_confirmation|current_password|new_password|passwd|secret|token|api_key|apikey)$/i.test(k))) expect(await service.get('t1', 'CreacionDePedidoConTokenDeAutenticacion', 'read-1')).not.toHaveProperty(secret);
+    expect((await service.list('t1', 'CreacionDePedidoConTokenDeAutenticacion')).items.map(i => i.id)).toContain('read-1');
+    expect((await service.list('t2', 'CreacionDePedidoConTokenDeAutenticacion')).total).toBe(0);
+    expect(await service.get('t2', 'CreacionDePedidoConTokenDeAutenticacion', 'read-1')).toBeUndefined();
+    if (REQUIRED.length) {
+      await expect(service.handle({ tenantId: 't1', aggregateId: 'read-2', command: COMMAND, payload: {} })).rejects.toThrow(new RegExp(`${REQUIRED[0]} is required`));
+      expect(await service.load('t1', 'read-2')).toBeUndefined();
+    }
+    if (ROLES.length) {
+      await expect(service.handle({ tenantId: 't1', aggregateId: 'read-3', command: COMMAND, payload: PAYLOAD, caller: { roles: [], permissions: [] } })).rejects.toThrow(/requires the role/);
+      await service.handle({ tenantId: 't1', aggregateId: 'read-3', command: COMMAND, payload: PAYLOAD, caller: { roles: [ROLES[0]], permissions: [] } });
+    }
+  });
+
   it('IT4 tenants cannot read or change each other\'s aggregates', async () => {
     const service = new CommandService(pool, schema);
-    await service.handle({ tenantId: 'tenant-a', aggregateId: 'shared-id', command: COMMAND });
+    await service.handle({ tenantId: 'tenant-a', aggregateId: 'shared-id', command: COMMAND, payload: PAYLOAD });
     expect(await service.load('tenant-b', 'shared-id')).toBeUndefined();
-    await service.handle({ tenantId: 'tenant-b', aggregateId: 'shared-id', command: COMMAND });
+    await service.handle({ tenantId: 'tenant-b', aggregateId: 'shared-id', command: COMMAND, payload: PAYLOAD });
     expect(await service.load('tenant-a', 'shared-id')).toMatchObject({ version: 1 });
     expect(await service.load('tenant-b', 'shared-id')).toMatchObject({ version: 1 });
     expect(await count('ghk_outbox', 'tenant_id = $1', ['tenant-a'])).toBe(1);
@@ -161,7 +185,7 @@ describe('CreacionDePedidoConTokenDeAutenticacion runtime (PostgreSQL + event br
 
   it('IT7 the incoming trace context flows through command, outbox, publish and consume spans', async () => {
     const service = new CommandService(pool, schema);
-    await service.handle({ tenantId: 't1', aggregateId: 'agg-1', command: COMMAND, traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' });
+    await service.handle({ tenantId: 't1', aggregateId: 'agg-1', command: COMMAND, payload: PAYLOAD, traceparent: '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01' });
     const row = (await pool.query(`SELECT traceparent FROM ${schema}.ghk_outbox`)).rows[0];
     expect(row.traceparent).toContain('4bf92f3577b34da6a3ce929d0e0e4736');
 

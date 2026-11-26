@@ -45,9 +45,20 @@ export function signJwt(claims: JwtClaims, secret: string): string {
  * missing, invalid or has no tenant. Headers such as X-Tenant-Id are never trusted.
  */
 export function tenantFromAuthorization(authorization: string | undefined, secret = process.env.JWT_SECRET ?? ''): string | undefined {
+  return claimsFromAuthorization(authorization, secret)?.tenantId;
+}
+
+const strings = (v: unknown) => (Array.isArray(v) ? v.map(String) : typeof v === 'string' && v ? v.split(/[ ,]+/).filter(Boolean) : []);
+
+/** Tenant, subject, roles and permissions of a valid Bearer token with a tenant (roles: `roles` claim; permissions: `permissions` or `scope`). */
+export function claimsFromAuthorization(authorization: string | undefined, secret = process.env.JWT_SECRET ?? ''): { tenantId: string; subject?: string; roles: string[]; permissions: string[] } | undefined {
   const match = /^Bearer\s+(.+)$/i.exec(authorization ?? '');
   if (!match) return undefined;
   const claims = verifyJwt(match[1].trim(), secret);
   const tenant = claims?.[TENANT_CLAIM];
-  return typeof tenant === 'string' && tenant.trim() ? tenant : undefined;
+  if (!claims || typeof tenant !== 'string' || !tenant.trim()) return undefined;
+  return { tenantId: tenant, ...(typeof claims.sub === 'string' ? { subject: claims.sub } : {}), roles: strings(claims.roles), permissions: [...strings(claims.permissions), ...strings(claims.scope)] };
 }
+
+/** Lifetime of the tokens the identity service issues (GHK_TOKEN_TTL_SECONDS, default 8 h). */
+export const TOKEN_TTL_SECONDS = Number(process.env.GHK_TOKEN_TTL_SECONDS ?? 28800);
