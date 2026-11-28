@@ -3,18 +3,24 @@ import { CommandService } from '../runtime/command-service';
 import type { Caller } from '../runtime/contract';
 import { DomainValidationError } from './domain/creacion-de-pedido-con-token-de-autenticacion.aggregate';
 import { JwtTenantGuard, OptionalJwtTenantGuard } from '../auth/jwt-tenant.guard';
+import { ERROR_STYLE } from '../http/problem';
 
 const STATUS = { created: HttpStatus.ACCEPTED, replayed: HttpStatus.OK, 'in-progress': HttpStatus.CONFLICT } as const;
 
 type AuthenticatedRequest = { tenantId: string; caller?: Caller };
 
-/** Domain errors as HTTP: 403 for a missing role, 422 (with the fields) for a broken rule. By name: every feature's domain module declares its own classes. */
+/**
+ * Domain errors as HTTP: 403 for a missing role, 422 for a broken rule (VALIDATION with the fields, else DOMAIN_RULE).
+ * By name: every feature's domain module declares its own classes. `code` is read by the problem filter (api.errors).
+ */
 export function httpError(err: unknown): unknown {
   const name = (err as Error)?.name;
-  if (name === 'ForbiddenError') return new HttpException((err as Error).message, HttpStatus.FORBIDDEN);
+  if (name === 'ForbiddenError') return new HttpException({ statusCode: 403, message: (err as Error).message, code: 'FORBIDDEN' }, HttpStatus.FORBIDDEN);
+  // Another owner's aggregate (BOLA): not found, so its existence is not revealed.
+  if (name === 'NotFoundError') return new HttpException({ statusCode: 404, message: (err as Error).message, code: 'NOT_FOUND' }, HttpStatus.NOT_FOUND);
   if (err instanceof DomainValidationError || name === 'DomainValidationError') {
     const errors = (err as { errors?: unknown }).errors;
-    return new HttpException({ statusCode: 422, message: (err as Error).message, ...(errors ? { errors } : {}) }, HttpStatus.UNPROCESSABLE_ENTITY);
+    return new HttpException({ statusCode: 422, message: (err as Error).message, code: errors ? 'VALIDATION' : 'DOMAIN_RULE', ...(errors ? { errors } : {}) }, HttpStatus.UNPROCESSABLE_ENTITY);
   }
   return err;
 }
@@ -62,12 +68,17 @@ export class CreacionDePedidoConTokenDeAutenticacionController {
     @Req() req: AuthenticatedRequest,
     @Res({ passthrough: true }) res: { status(code: number): unknown }
   ) {
+    let result;
     try {
-      const result = await this.commands.handle({ tenantId: req.tenantId, aggregateType: 'CreacionDePedidoConTokenDeAutenticacion', aggregateId: id, command, payload: payload ?? {}, idempotencyKey, traceparent, caller: req.caller });
-      res.status(STATUS[result.status]);
-      return result;
+      result = await this.commands.handle({ tenantId: req.tenantId, aggregateType: 'CreacionDePedidoConTokenDeAutenticacion', aggregateId: id, command, payload: payload ?? {}, idempotencyKey, traceparent, caller: req.caller });
     } catch (err) {
       throw httpError(err);
     }
+    // RFC 9457: a request still in progress is a problem, not a command result.
+    if (result.status === 'in-progress' && ERROR_STYLE === 'problem') {
+      throw new HttpException({ statusCode: 409, message: 'A request with this Idempotency-Key is still in progress', code: 'IDEMPOTENCY_IN_PROGRESS' }, HttpStatus.CONFLICT);
+    }
+    res.status(STATUS[result.status]);
+    return result;
   }
 }

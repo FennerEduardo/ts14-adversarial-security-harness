@@ -1,10 +1,11 @@
 import { pbkdf2Sync, randomBytes, randomUUID, timingSafeEqual } from 'crypto';
 import bcrypt from 'bcryptjs';
-import { SpanKind, SpanStatusCode, trace } from '@opentelemetry/api';
+import { SpanKind, SpanStatusCode, metrics, trace, type Counter, type Histogram } from '@opentelemetry/api';
 import type { Pool } from 'pg';
 import { DomainValidationError } from '../creacion-de-pedido-con-token-de-autenticacion/domain/creacion-de-pedido-con-token-de-autenticacion.aggregate';
 import { CreacionDePedidoConTokenDeAutenticacionAggregate, type CreacionDePedidoConTokenDeAutenticacionCommand, type CreacionDePedidoConTokenDeAutenticacionState } from '../creacion-de-pedido-con-token-de-autenticacion/domain/creacion-de-pedido-con-token-de-autenticacion.aggregate';
-import { CONTRACTS, authorize, validate, type Caller } from './contract';
+import { CONTRACTS, authorize, isSensitive, normalizeMoney, validate, type Caller } from './contract';
+import { ForbiddenError, NotFoundError, masked, ownerScope } from './contract';
 import { schemaName } from './schema';
 import { contextFrom, traceparentOf, tracer } from './telemetry';
 
@@ -35,6 +36,25 @@ const AGGREGATES: Record<string, AggregateRuntime> = {
 
 /** Aggregate type used when a request does not name one. */
 export const DEFAULT_AGGREGATE = 'CreacionDePedidoConTokenDeAutenticacion';
+
+type CommandMetrics = { commands: Counter; duration: Histogram };
+let metricsOf: { provider: unknown; instruments: CommandMetrics } | undefined;
+
+/** The RED instruments of the commands, from the global meter provider (the SDK one once runtime/otel.ts starts). */
+export function commandMetrics(): CommandMetrics {
+  const provider = metrics.getMeterProvider();
+  if (metricsOf?.provider !== provider) {
+    const meter = metrics.getMeter('ghk.runtime');
+    metricsOf = {
+      provider,
+      instruments: {
+        commands: meter.createCounter('ghk.commands', { unit: '{command}', description: 'Commands handled, by aggregate type, command and outcome' }),
+        duration: meter.createHistogram('ghk.command.duration', { unit: 's', description: 'Time to handle a command', advice: { explicitBucketBoundaries: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10] } })
+      }
+    };
+  }
+  return metricsOf.instruments;
+}
 
 export interface CommandRequest {
   tenantId: string;
@@ -92,7 +112,30 @@ export class CommandService {
     this.s = schemaName(schema);
   }
 
+  /**
+   * Runs a command and records its RED metrics (K-11): ghk.commands (count, by aggregate.type, command and outcome:
+   * created, replayed, in_progress, rejected, forbidden, not_found, error) and ghk.command.duration (seconds).
+   */
   async handle(req: CommandRequest): Promise<CommandResult> {
+    const started = performance.now();
+    let outcome = 'error';
+    try {
+      const result = await this.run(req);
+      outcome = result.status.replace('-', '_');
+      return result;
+    } catch (err) {
+      const name = (err as Error)?.name;
+      outcome = name === 'ForbiddenError' ? 'forbidden' : name === 'NotFoundError' ? 'not_found' : name === 'DomainValidationError' ? 'rejected' : 'error';
+      throw err;
+    } finally {
+      const attributes = { 'aggregate.type': req.aggregateType ?? DEFAULT_AGGREGATE, command: req.command, outcome };
+      const { commands, duration } = commandMetrics();
+      commands.add(1, attributes);
+      duration.record((performance.now() - started) / 1000, attributes);
+    }
+  }
+
+  private async run(req: CommandRequest): Promise<CommandResult> {
     if (!req.tenantId) throw new DomainValidationError('tenantId is required');
     const aggregateType = req.aggregateType ?? DEFAULT_AGGREGATE;
     const kind = AGGREGATES[aggregateType];
@@ -102,6 +145,7 @@ export class CommandService {
     // Fields starting with _ belong to the service (the identity's password hash): a command never writes them.
     const payload = Object.fromEntries(Object.entries(req.payload ?? {}).filter(([k]) => !k.startsWith('_')));
     validate(op, payload);
+    normalizeMoney(op, payload);
     const parent = contextFrom(req.traceparent);
     const span = tracer().startSpan(`${aggregateType}.${req.command}`, {
       kind: SpanKind.INTERNAL,
@@ -120,22 +164,33 @@ export class CommandService {
           return { status: 'in-progress', aggregateId: req.aggregateId };
         }
       }
-      const { rows } = await client.query(`SELECT state, version, data FROM ${this.s}.ghk_aggregates WHERE tenant_id = $1 AND aggregate_type = $2 AND id = $3 FOR UPDATE`, [req.tenantId, aggregateType, req.aggregateId]);
+      const { rows } = await client.query(`SELECT state, version, data, owner_id FROM ${this.s}.ghk_aggregates WHERE tenant_id = $1 AND aggregate_type = $2 AND id = $3 FOR UPDATE`, [req.tenantId, aggregateType, req.aggregateId]);
+      // BOLA: another owner's aggregate does not exist for this caller (404, not 403: its existence is not revealed).
+      const scope = ownerScope(aggregateType, req.caller);
+      if (rows[0] && scope !== undefined && (scope === null || rows[0].owner_id !== scope)) throw new NotFoundError(`${aggregateType} ${req.aggregateId} was not found`);
+      if (!rows[0] && scope === null) throw new ForbiddenError(`${aggregateType} needs a token with a subject (sub) to own what it creates`);
       const aggregate = rows[0]
         ? kind.restore(req.aggregateId, String(rows[0].state), Number(rows[0].version))
         : kind.create(req.aggregateId);
       const handler = kind.commands[req.command];
       if (!handler) throw new DomainValidationError(`Unknown command ${req.command}`);
       // Secrets (a password, a reset token) are validated, never stored: not in the read model, not in the event.
-      const stored = Object.fromEntries(Object.entries(payload).filter(([k]) => !SECRET.test(k)));
+      const stored = Object.fromEntries(Object.entries(payload).filter(([k]) => !SECRET.test(k) && !isSensitive(aggregateType, k)));
       const event = handler(aggregate, { id: req.aggregateId, payload: stored });
       // The read model: the fields the commands wrote, the last value of each.
-      const data = { ...parseData(rows[0]?.data), ...stored };
+      const data: Record<string, unknown> = { ...parseData(rows[0]?.data), ...stored };
+      // The owner is set once, when the aggregate is created: the caller, or the payload's owner field when a bypass
+      // role (a teller) creates it for a customer. Its field in the read model always names it.
+      const ownerField = CONTRACTS[aggregateType]?.owner;
+      const owner: string | null = rows[0]
+        ? (rows[0].owner_id ?? null)
+        : !ownerField ? null : scope !== undefined ? scope : (payload[ownerField] != null && payload[ownerField] !== '' ? String(payload[ownerField]) : req.caller?.subject ?? null);
+      if (ownerField && owner !== null) data[ownerField] = owner;
 
       await client.query(
-        `INSERT INTO ${this.s}.ghk_aggregates (tenant_id, aggregate_type, id, state, version, data, deleted) VALUES ($1, $2, $3, $4, $5, $6, $7)
+        `INSERT INTO ${this.s}.ghk_aggregates (tenant_id, aggregate_type, id, state, version, data, deleted, owner_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (tenant_id, aggregate_type, id) DO UPDATE SET state = EXCLUDED.state, version = EXCLUDED.version, data = EXCLUDED.data, deleted = EXCLUDED.deleted, updated_at = now()`,
-        [req.tenantId, aggregateType, req.aggregateId, aggregate.state, aggregate.version, JSON.stringify(data), Boolean(op?.deletes)]
+        [req.tenantId, aggregateType, req.aggregateId, aggregate.state, aggregate.version, JSON.stringify(data), Boolean(op?.deletes), owner]
       );
       // A command of a role aggregate (AssignDocente) gives its role to the user it names, or to the caller.
       const role = CONTRACTS[aggregateType]?.grants?.[req.command];
@@ -178,6 +233,13 @@ export class CommandService {
     const n = Math.min(200, Math.max(1, Math.floor(size) || 20));
     const where = ['tenant_id = $1', 'aggregate_type = $2', 'NOT deleted'];
     const params: unknown[] = [tenantId, aggregateType];
+    // BOLA: a caller limited to its own aggregates lists only those.
+    const scope = ownerScope(aggregateType, caller);
+    if (scope === null) return { items: [], page: Math.max(1, Math.floor(page) || 1), size: Math.min(200, Math.max(1, Math.floor(size) || 20)), total: 0 };
+    if (scope !== undefined) {
+      params.push(scope);
+      where.push(`owner_id = $${params.length}`);
+    }
     for (const [k, v] of Object.entries(filters)) {
       if (!FIELD.test(k) || k.startsWith('_')) continue;
       params.push(k, String(v));
@@ -186,14 +248,19 @@ export class CommandService {
     const sql = `FROM ${this.s}.ghk_aggregates WHERE ${where.join(' AND ')}`;
     const total = Number((await this.pool.query(`SELECT count(*) AS n ${sql}`, params)).rows[0].n);
     const { rows } = await this.pool.query(`SELECT id, state, version, data ${sql} ORDER BY updated_at DESC, id LIMIT ${n} OFFSET ${(p - 1) * n}`, params);
-    return { items: rows.map(r => ({ ...visible(parseData(r.data)), id: r.id, state: r.state, version: Number(r.version) })), page: p, size: n, total };
+    return { items: rows.map(r => ({ ...masked(aggregateType, visible(parseData(r.data))), id: r.id, state: r.state, version: Number(r.version) })), page: p, size: n, total };
   }
 
   /** One aggregate of the tenant (undefined when it does not exist, belongs to another tenant or was deleted). */
   async get(tenantId: string, aggregateType: string, aggregateId: string, caller?: Caller): Promise<ReadItem | undefined> {
     if (caller) authorize(CONTRACTS[aggregateType]?.get, caller, `${aggregateType}.get`);
-    const { rows } = await this.pool.query(`SELECT id, state, version, data FROM ${this.s}.ghk_aggregates WHERE tenant_id = $1 AND aggregate_type = $2 AND id = $3 AND NOT deleted`, [tenantId, aggregateType, aggregateId]);
-    return rows[0] ? { ...visible(parseData(rows[0].data)), id: rows[0].id, state: rows[0].state, version: Number(rows[0].version) } : undefined;
+    // BOLA: another owner's aggregate is not found.
+    const scope = ownerScope(aggregateType, caller);
+    if (scope === null) return undefined;
+    const { rows } = await this.pool.query(
+      `SELECT id, state, version, data FROM ${this.s}.ghk_aggregates WHERE tenant_id = $1 AND aggregate_type = $2 AND id = $3 AND NOT deleted${scope !== undefined ? ' AND owner_id = $4' : ''}`,
+      scope !== undefined ? [tenantId, aggregateType, aggregateId, scope] : [tenantId, aggregateType, aggregateId]);
+    return rows[0] ? { ...masked(aggregateType, visible(parseData(rows[0].data))), id: rows[0].id, state: rows[0].state, version: Number(rows[0].version) } : undefined;
   }
 }
 

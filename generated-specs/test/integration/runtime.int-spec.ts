@@ -2,7 +2,8 @@
 // (GHK_BROKER: rabbitmq with AMQP_URL, pubsub with PUBSUB_PROJECT_ID [+ PUBSUB_EMULATOR_HOST], servicebus).
 // Requires DATABASE_URL. Run with: npm run test:integration
 import { randomUUID } from 'crypto';
-import { SpanKind, trace } from '@opentelemetry/api';
+import { SpanKind, metrics, trace } from '@opentelemetry/api';
+import { AggregationTemporality, InMemoryMetricExporter, MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 import { BasicTracerProvider, InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { Pool } from 'pg';
 import { CommandService, InboxConsumer, OutboxRelay, SagaOrchestrator, brokerConfigured, connectBroker, migrate, pgConnectionString, topology, type Broker, type BrokerMessage, type Topology } from '../../src/runtime/index';
@@ -19,7 +20,7 @@ const EVENT = 'ProcessCreacionDePedidoConTokenDeAutenticacionCompleted';
 const PAYLOAD: Record<string, unknown> = {};
 const REQUIRED: string[] = [];
 /** The fields the reads return: secrets (a password) are never stored. */
-const visiblePayload = (p: Record<string, unknown>) => Object.fromEntries(Object.entries(p).filter(([k]) => !/^(password|password_confirmation|current_password|new_password|passwd|secret|token|api_key|apikey)$/i.test(k) && !/^(id|state|version)$/.test(k)));
+const VISIBLE: Record<string, unknown> = {};
 const ROLES: string[] = [];
 let pool: Pool;
 let broker: Broker;
@@ -79,6 +80,26 @@ afterEach(async () => {
 });
 
 describe('CreacionDePedidoConTokenDeAutenticacion runtime (PostgreSQL + event broker)', () => {
+  it('records the RED metrics of the commands: count by outcome and duration (K-11)', async () => {
+    metrics.disable();
+    const reader = new PeriodicExportingMetricReader({ exporter: new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE), exportIntervalMillis: 3_600_000 });
+    const provider = new MeterProvider({ readers: [reader] });
+    metrics.setGlobalMeterProvider(provider);
+    try {
+      const service = new CommandService(pool, schema);
+      await service.handle({ tenantId: 'metrics', aggregateId: `m-${uid()}`, command: COMMAND, payload: PAYLOAD });
+      await expect(service.handle({ tenantId: 'metrics', aggregateId: `m-${uid()}`, command: 'no_such_command' })).rejects.toThrow();
+      const { resourceMetrics } = await reader.collect();
+      const all = resourceMetrics.scopeMetrics.flatMap(s => s.metrics);
+      const outcomes = all.find(x => x.descriptor.name === 'ghk.commands')?.dataPoints.map(p => p.attributes.outcome) ?? [];
+      expect(outcomes).toEqual(expect.arrayContaining(['created', 'rejected']));
+      expect(all.some(x => x.descriptor.name === 'ghk.command.duration' && x.descriptor.unit === 's')).toBe(true);
+    } finally {
+      metrics.disable();
+      await provider.shutdown();
+    }
+  });
+
   it('IT1 persists the aggregate and exactly one outbox row atomically; a domain error persists nothing', async () => {
     const service = new CommandService(pool, schema);
     const result = await service.handle({ tenantId: 't1', aggregateId: 'agg-1', command: COMMAND, payload: PAYLOAD });
@@ -123,7 +144,7 @@ describe('CreacionDePedidoConTokenDeAutenticacion runtime (PostgreSQL + event br
   it('IT8 the reads return what the commands wrote; the fields and the roles of the feature are enforced', async () => {
     const service = new CommandService(pool, schema);
     await service.handle({ tenantId: 't1', aggregateId: 'read-1', command: COMMAND, payload: PAYLOAD });
-    expect(await service.get('t1', 'CreacionDePedidoConTokenDeAutenticacion', 'read-1')).toMatchObject({ id: 'read-1', version: 1, ...visiblePayload(PAYLOAD) });
+    expect(await service.get('t1', 'CreacionDePedidoConTokenDeAutenticacion', 'read-1')).toMatchObject({ id: 'read-1', version: 1, ...VISIBLE });
     for (const secret of Object.keys(PAYLOAD).filter(k => /^(password|password_confirmation|current_password|new_password|passwd|secret|token|api_key|apikey)$/i.test(k))) expect(await service.get('t1', 'CreacionDePedidoConTokenDeAutenticacion', 'read-1')).not.toHaveProperty(secret);
     expect((await service.list('t1', 'CreacionDePedidoConTokenDeAutenticacion')).items.map(i => i.id)).toContain('read-1');
     expect((await service.list('t2', 'CreacionDePedidoConTokenDeAutenticacion')).total).toBe(0);
@@ -134,7 +155,7 @@ describe('CreacionDePedidoConTokenDeAutenticacion runtime (PostgreSQL + event br
     }
     if (ROLES.length) {
       await expect(service.handle({ tenantId: 't1', aggregateId: 'read-3', command: COMMAND, payload: PAYLOAD, caller: { roles: [], permissions: [] } })).rejects.toThrow(/requires the role/);
-      await service.handle({ tenantId: 't1', aggregateId: 'read-3', command: COMMAND, payload: PAYLOAD, caller: { roles: [ROLES[0]], permissions: [] } });
+      await service.handle({ tenantId: 't1', aggregateId: 'read-3', command: COMMAND, payload: PAYLOAD, caller: { subject: 'u1', roles: [ROLES[0]], permissions: [] } });
     }
   });
 

@@ -18,9 +18,11 @@ export interface AggregateContract {
   get: OperationContract;
   /** Commands of a role aggregate and the role each one gives the user (AssignDocente → docente). */
   grants?: Record<string, string>;
+  /** BOLA: the field that names the owner (@owner:<field>); null when the aggregate belongs to the whole tenant. */
+  owner?: string | null;
 }
 
-export const CONTRACTS: Record<string, AggregateContract> = {"CreacionDePedidoConTokenDeAutenticacion":{"fields":[],"commands":{"process_creacion_de_pedido_con_token_de_autenticacion":{"fields":[],"roles":[],"permissions":[],"deletes":false}},"list":{"roles":[],"permissions":[],"public":false},"get":{"roles":[],"permissions":[],"public":false},"grants":{}}};
+export const CONTRACTS: Record<string, AggregateContract> = {"CreacionDePedidoConTokenDeAutenticacion":{"fields":[],"commands":{"process_creacion_de_pedido_con_token_de_autenticacion":{"fields":[],"roles":[],"permissions":[],"deletes":false}},"list":{"roles":[],"permissions":[],"public":false},"get":{"roles":[],"permissions":[],"public":false},"grants":{},"owner":null}};
 
 /** Who calls: the roles and permissions of the validated token. */
 export interface Caller {
@@ -34,6 +36,30 @@ export class ForbiddenError extends Error {
     super(message);
     this.name = 'ForbiddenError';
   }
+}
+
+/** An aggregate the caller may not see (another owner's, OWASP API1): 404, so its existence is not revealed. */
+export class NotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'NotFoundError';
+  }
+}
+
+/** Roles that act on every aggregate of the tenant whoever owns it (GHK_OWNER_BYPASS_ROLES, e.g. "teller,backoffice"). */
+export function ownerBypassRoles(): string[] {
+  return (process.env.GHK_OWNER_BYPASS_ROLES ?? '').split(/[ ,]+/).filter(Boolean);
+}
+
+/**
+ * The owner a caller is limited to on an aggregate type with @owner: its subject (`sub`), or null when its token has
+ * none. undefined when there is no limit: no caller (internal use), no owner on the type, or a bypass role.
+ */
+export function ownerScope(aggregateType: string, caller: Caller | undefined): string | null | undefined {
+  if (!caller || !CONTRACTS[aggregateType]?.owner) return undefined;
+  const bypass = ownerBypassRoles();
+  if (caller.roles.some(r => bypass.includes(r))) return undefined;
+  return caller.subject ?? null;
 }
 
 /** A field that breaks a rule, as the 422 response lists it. */
@@ -65,6 +91,48 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const empty = (v: unknown) => v === undefined || v === null || v === '';
 const size = (v: unknown) => (typeof v === 'string' || Array.isArray(v) ? v.length : Number(v));
 
+/** The rules of a field of an aggregate type, from the commands that write it (K-07: sensitive, mask:last4, mask:email). */
+export function fieldRulesOf(aggregateType: string, field: string): string[] {
+  return Object.values(CONTRACTS[aggregateType]?.commands ?? {}).flatMap(op => (op.fields ?? []).filter(f => f.name === field).flatMap(f => f.rules));
+}
+
+/** A field whose rules say sensitive: validated, never stored in the read model nor published in the event. */
+export const isSensitive = (aggregateType: string, field: string) => fieldRulesOf(aggregateType, field).includes('sensitive');
+
+const maskLast4 = (v: unknown) => { const s = String(v); return s.length <= 4 ? '*'.repeat(s.length) : '*'.repeat(s.length - 4) + s.slice(-4); };
+const maskEmail = (v: unknown) => { const [user, domain] = String(v).split('@'); return domain ? `${user.slice(0, 1)}***@${domain}` : '***'; };
+
+/** What the reads return of the fields with mask:last4 ("************1234") or mask:email ("j***@example.com"). */
+export function masked(aggregateType: string, data: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...data };
+  for (const [k, v] of Object.entries(out)) {
+    if (v === null || v === undefined || v === '') continue;
+    const rules = fieldRulesOf(aggregateType, k);
+    if (rules.includes('mask:last4')) out[k] = maskLast4(v);
+    else if (rules.includes('mask:email')) out[k] = maskEmail(v);
+  }
+  return out;
+}
+
+/** Decimals of an ISO 4217 currency (2 unless listed): the money fields carry at most these. */
+const SCALES: Record<string, number> = {"BIF":0,"CLP":0,"DJF":0,"GNF":0,"ISK":0,"JPY":0,"KMF":0,"KRW":0,"PYG":0,"RWF":0,"UGX":0,"UYI":0,"VND":0,"VUV":0,"XAF":0,"XOF":0,"XPF":0,"BHD":3,"IQD":3,"JOD":3,"KWD":3,"LYD":3,"OMR":3,"TND":3,"CLF":4,"UYW":4};
+const MONEY_TEXT = /^-?\d{1,18}(\.\d+)?$/;
+/** The currency of a payload's money fields: its currency field, else GHK_DEFAULT_CURRENCY. */
+const currencyOf = (payload: Record<string, unknown>) =>
+  String(["currency","moneda","currency_code"].map(k => payload[k]).find(v => typeof v === 'string' && v) ?? process.env.GHK_DEFAULT_CURRENCY ?? '').toUpperCase();
+const scaleOf = (currency: string) => SCALES[currency] ?? 2;
+
+/** The money fields with exactly the decimals of their currency ("1250.5" COP → "1250.50"), once they are valid. */
+export function normalizeMoney(op: OperationContract | undefined, payload: Record<string, unknown>): void {
+  const scale = scaleOf(currencyOf(payload));
+  for (const f of op?.fields ?? []) {
+    const v = payload[f.name];
+    if (!f.rules.includes('money') || typeof v !== 'string' || !MONEY_TEXT.test(v)) continue;
+    const [whole, decimals = ''] = v.split('.');
+    payload[f.name] = scale ? `${whole}.${decimals.padEnd(scale, '0')}` : whole;
+  }
+}
+
 /** The errors of a payload against the fields of an operation (empty when it is valid). */
 export function fieldErrors(op: OperationContract | undefined, payload: Record<string, unknown>): FieldError[] {
   const errors: FieldError[] = [];
@@ -89,6 +157,9 @@ export function fieldErrors(op: OperationContract | undefined, payload: Record<s
       else if (name === 'max' && Number.isFinite(n) && size(v) > n) fail(name, `must be at most ${param}`);
       else if (name === 'min' && Number.isFinite(n) && size(v) < n) fail(name, `must be at least ${param}`);
       else if (name === 'enum' && !param.split(',').includes(String(v))) fail(name, `must be one of ${param}`);
+      // Money (K-03): a decimal amount as text, never a float, with at most the decimals of its currency.
+      else if (name === 'money' && !(typeof v === 'string' && MONEY_TEXT.test(v) && (v.split('.')[1] ?? '').length <= scaleOf(currencyOf(payload)))) fail(name, `must be an amount as text with at most ${scaleOf(currencyOf(payload))} decimals, e.g. "1250.00"`);
+      else if (name === 'currency' && !(typeof v === 'string' && /^[A-Z]{3}$/.test(v))) fail(name, 'must be an ISO 4217 currency code, e.g. "COP"');
     }
   }
   return errors;

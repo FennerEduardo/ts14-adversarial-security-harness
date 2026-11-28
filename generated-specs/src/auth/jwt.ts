@@ -45,13 +45,18 @@ export function signJwt(claims: JwtClaims, secret: string): string {
  * missing, invalid or has no tenant. Headers such as X-Tenant-Id are never trusted.
  */
 export function tenantFromAuthorization(authorization: string | undefined, secret = process.env.JWT_SECRET ?? ''): string | undefined {
-  return claimsFromAuthorization(authorization, secret)?.tenantId;
+  return (claimsFromAuthorization(authorization, secret))?.tenantId;
 }
 
 const strings = (v: unknown) => (Array.isArray(v) ? v.map(String) : typeof v === 'string' && v ? v.split(/[ ,]+/).filter(Boolean) : []);
 
-/** Tenant, subject, roles and permissions of a valid Bearer token with a tenant (roles: `roles` claim; permissions: `permissions` or `scope`). */
-export function claimsFromAuthorization(authorization: string | undefined, secret = process.env.JWT_SECRET ?? ''): { tenantId: string; subject?: string; roles: string[]; permissions: string[] } | undefined {
+type TokenClaims = { tenantId: string; subject?: string; roles: string[]; permissions: string[] };
+
+/**
+ * Tenant, subject, roles and permissions of a valid Bearer token with a tenant (roles: `roles` claim; permissions:
+ * `permissions` or `scope`).
+ */
+export function claimsFromAuthorization(authorization: string | undefined, secret = process.env.JWT_SECRET ?? ''): TokenClaims | undefined {
   const match = /^Bearer\s+(.+)$/i.exec(authorization ?? '');
   if (!match) return undefined;
   const claims = verifyJwt(match[1].trim(), secret);

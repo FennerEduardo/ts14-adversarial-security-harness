@@ -105,6 +105,26 @@
               }
             }
           },
+          "403": {
+            "description": "The token lacks a role or permission the command requires",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The aggregate belongs to another owner (features with @owner): its existence is not revealed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "409": {
             "description": "A request with the same Idempotency-Key is still in progress",
             "content": {
